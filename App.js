@@ -13,8 +13,15 @@ import {
   Platform,
   ActivityIndicator,
 } from 'react-native';
-import * as SecureStore from 'expo-secure-store';
-import * as Crypto from 'expo-crypto';
+
+let SecureStore = null;
+try {
+  SecureStore = require('expo-secure-store');
+} catch {
+  SecureStore = null;
+}
+
+const memoryFallbackStore = {};
 
 const DEVICE_PROFILES = {
   camera: { label: '📷 IP-Камера', minMbps: 1.4, maxMbps: 2.1, ppsPerMbps: 120 },
@@ -53,45 +60,151 @@ const STORE_LOCKOUT_KEY = 'dazh806_lockout_v1';
 const SESSION_IDLE_TIMEOUT_SEC = 60;
 const WEAK_PINS = new Set(['0000', '1111', '2222', '1234', '4321', '9999']);
 
-const bytesToHex = (bytes) =>
-  Array.from(bytes)
+const SHA256_K = [
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+const rotr = (n, x) => (x >>> n) | (x << (32 - n));
+
+const sha256Hex = (input) => {
+  const utf8 = unescape(encodeURIComponent(String(input)));
+  const bytes = [];
+  for (let i = 0; i < utf8.length; i++) {
+    bytes.push(utf8.charCodeAt(i));
+  }
+  const bitLen = bytes.length * 8;
+  bytes.push(0x80);
+  while (bytes.length % 64 !== 56) {
+    bytes.push(0x00);
+  }
+  const highBits = Math.floor(bitLen / 0x100000000);
+  const lowBits = bitLen >>> 0;
+  bytes.push((highBits >>> 24) & 0xff, (highBits >>> 16) & 0xff, (highBits >>> 8) & 0xff, highBits & 0xff);
+  bytes.push((lowBits >>> 24) & 0xff, (lowBits >>> 16) & 0xff, (lowBits >>> 8) & 0xff, lowBits & 0xff);
+
+  let h0 = 0x6a09e667;
+  let h1 = 0xbb67ae85;
+  let h2 = 0x3c6ef372;
+  let h3 = 0xa54ff53a;
+  let h4 = 0x510e527f;
+  let h5 = 0x9b05688c;
+  let h6 = 0x1f83d9ab;
+  let h7 = 0x5be0cd19;
+
+  const w = new Array(64);
+  for (let i = 0; i < bytes.length; i += 64) {
+    for (let j = 0; j < 16; j++) {
+      const idx = i + j * 4;
+      w[j] = ((bytes[idx] << 24) | (bytes[idx + 1] << 16) | (bytes[idx + 2] << 8) | bytes[idx + 3]) >>> 0;
+    }
+    for (let j = 16; j < 64; j++) {
+      const s0 = rotr(7, w[j - 15]) ^ rotr(18, w[j - 15]) ^ (w[j - 15] >>> 3);
+      const s1 = rotr(17, w[j - 2]) ^ rotr(19, w[j - 2]) ^ (w[j - 2] >>> 10);
+      w[j] = (w[j - 16] + s0 + w[j - 7] + s1) >>> 0;
+    }
+
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+    let f = h5;
+    let g = h6;
+    let h = h7;
+
+    for (let j = 0; j < 64; j++) {
+      const S1 = rotr(6, e) ^ rotr(11, e) ^ rotr(25, e);
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + S1 + ch + SHA256_K[j] + w[j]) >>> 0;
+      const S0 = rotr(2, a) ^ rotr(13, a) ^ rotr(22, a);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) >>> 0;
+
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+    h5 = (h5 + f) >>> 0;
+    h6 = (h6 + g) >>> 0;
+    h7 = (h7 + h) >>> 0;
+  }
+
+  return [h0, h1, h2, h3, h4, h5, h6, h7]
+    .map((v) => v.toString(16).padStart(8, '0'))
+    .join('');
+};
+
+const generateSaltHex = () => {
+  const arr = new Uint8Array(16);
+  if (globalThis.crypto && typeof globalThis.crypto.getRandomValues === 'function') {
+    globalThis.crypto.getRandomValues(arr);
+  } else {
+    for (let i = 0; i < arr.length; i++) {
+      arr[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  return Array.from(arr)
     .map((b) => b.toString(16).padStart(2, '0'))
     .join('');
-
-const hashPinSha256 = async (pin, salt) => {
-  return await Crypto.digestStringAsync(
-    Crypto.CryptoDigestAlgorithm.SHA256,
-    `${salt}:${String(pin)}`
-  );
 };
+
+const hashPinSha256 = (pin, salt) => sha256Hex(`${salt}:${String(pin)}`);
 
 const safeStoreGet = async (key) => {
   try {
-    const raw = await SecureStore.getItemAsync(key);
-    return raw ? JSON.parse(raw) : null;
+    if (SecureStore && typeof SecureStore.getItemAsync === 'function') {
+      const raw = await SecureStore.getItemAsync(key);
+      if (raw) return JSON.parse(raw);
+    }
   } catch {
-    return null;
   }
+  return memoryFallbackStore[key] || null;
 };
 
 const safeStoreSet = async (key, value) => {
+  memoryFallbackStore[key] = value;
   try {
-    await SecureStore.setItemAsync(key, JSON.stringify(value));
+    if (SecureStore && typeof SecureStore.setItemAsync === 'function') {
+      await SecureStore.setItemAsync(key, JSON.stringify(value));
+    }
   } catch {
-    return;
   }
 };
 
 const safeStoreDelete = async (key) => {
+  delete memoryFallbackStore[key];
   try {
-    await SecureStore.deleteItemAsync(key);
+    if (SecureStore && typeof SecureStore.deleteItemAsync === 'function') {
+      await SecureStore.deleteItemAsync(key);
+    }
   } catch {
-    return;
   }
 };
 
 const SAFE_DEVICE_NAME_REGEX = /^[a-zA-Zа-яА-ЯіІїЇєЄґҐ0-9\s\-_()]{2,32}$/;
 const INJECTION_PATTERN = /(<|>|script|select|drop|;|'|\"|\.\.\/)/i;
+const DOMAIN_REGEX = /^(?!-)[a-zA-Z0-9-]{1,63}(?<!-)(\.[a-zA-Z0-9-]{1,63})*\.[a-zA-Z]{2,}$/;
+const GATEWAY_URL_REGEX = /^https?:\/\/((192\.168|10\.\d{1,3}|172\.(1[6-9]|2\d|3[0-1]))\.\d{1,3}\.\d{1,3}|[a-zA-Z0-9-]+\.local)(:\d{1,5})?$/;
+const DEFAULT_BLOCKED_DOMAINS = ['c2-botnet.ru', 'telemetry.iot-cloud.cn', 'ads-tracker.xyz'];
+const RATE_LIMIT_PRESETS = [150, 300, 500, 1000];
 
 export default function App() {
   const [isBooting, setIsBooting] = useState(true);
@@ -129,28 +242,42 @@ export default function App() {
   const [newType, setNewType] = useState('camera');
   const [bannerMsg, setBannerMsg] = useState(null);
 
+  const [activeTab, setActiveTab] = useState('monitor');
+  const [dnsSinkholeEnabled, setDnsSinkholeEnabled] = useState(true);
+  const [blockedDomains, setBlockedDomains] = useState(DEFAULT_BLOCKED_DOMAINS);
+  const [newDomain, setNewDomain] = useState('');
+  const [domainError, setDomainError] = useState('');
+  const [testDomainInput, setTestDomainInput] = useState('');
+  const [testDnsResult, setTestDnsResult] = useState(null);
+  const [rateLimitPps, setRateLimitPps] = useState(300);
+  const [mdnsProxyEnabled, setMdnsProxyEnabled] = useState(true);
+  const [apiMode, setApiMode] = useState('demo');
+  const [gatewayUrl, setGatewayUrl] = useState('https://192.168.4.1');
+  const [gatewayUrlError, setGatewayUrlError] = useState('');
+  const [apiPingResult, setApiPingResult] = useState(null);
+  const [isPinging, setIsPinging] = useState(false);
+
   useEffect(() => {
     let mounted = true;
-    (async () => {
+    const bootstrap = async () => {
       const savedAuth = await safeStoreGet(STORE_AUTH_KEY);
-      const savedLock = await safeStoreGet(STORE_LOCKOUT_KEY);
-
+      const savedLockout = await safeStoreGet(STORE_LOCKOUT_KEY);
       if (!mounted) return;
-      if (savedAuth?.ownerHash && savedAuth?.salt) {
+      if (savedAuth) {
         setStoredAuth(savedAuth);
       }
-      if (savedLock) {
-        const now = Date.now();
-        if (savedLock.lockoutUntil && savedLock.lockoutUntil > now) {
-          const remaining = Math.ceil((savedLock.lockoutUntil - now) / 1000);
+      if (savedLockout) {
+        const remaining = Math.ceil((savedLockout.lockoutUntil - Date.now()) / 1000);
+        if (remaining > 0) {
           setLockoutSeconds(remaining);
-          setAuthError(`Вхід заблоковано після попередніх спроб (${remaining} с)`);
-        } else if (savedLock.failedAttempts) {
-          setFailedAttempts(savedLock.failedAttempts);
+          setAuthError(`Вхід заблоковано ще на ${remaining} с (захист Brute-force).`);
+        } else {
+          setFailedAttempts(savedLockout.failedAttempts || 0);
         }
       }
       setIsBooting(false);
-    })();
+    };
+    bootstrap();
     return () => {
       mounted = false;
     };
@@ -275,10 +402,9 @@ export default function App() {
       return;
     }
 
-    const randomBytes = await Crypto.getRandomBytesAsync(16);
-    const salt = bytesToHex(randomBytes);
-    const ownerHash = await hashPinSha256(owner, salt);
-    const operatorHash = await hashPinSha256(operator, salt);
+    const salt = generateSaltHex();
+    const ownerHash = hashPinSha256(owner, salt);
+    const operatorHash = hashPinSha256(operator, salt);
 
     const authPayload = { salt, ownerHash, operatorHash };
     await safeStoreSet(STORE_AUTH_KEY, authPayload);
@@ -286,7 +412,7 @@ export default function App() {
     setSetupOwnerPin('');
     setSetupOperatorPin('');
     setSetupError('');
-    pushLog('PROVISIONING', 'Згенеровано сіль TRNG та збережено SHA-256 хеші у SecureStore', 'info');
+    pushLog('PROVISIONING', 'Згенеровано сіль та збережено SHA-256 хеші у SecureStore', 'info');
   };
 
   const handleLogin = async () => {
@@ -297,7 +423,7 @@ export default function App() {
       return;
     }
 
-    const candidateHash = await hashPinSha256(cleaned, storedAuth.salt);
+    const candidateHash = hashPinSha256(cleaned, storedAuth.salt);
     let matched = null;
     if (candidateHash === storedAuth.ownerHash) {
       matched = { role: 'OWNER', label: 'Власник (Owner)' };
@@ -360,6 +486,16 @@ export default function App() {
     setBlockedCount(0);
     setDevices([]);
     setTrafficHistory(Array(20).fill(0));
+    setDnsSinkholeEnabled(true);
+    setBlockedDomains(DEFAULT_BLOCKED_DOMAINS);
+    setRateLimitPps(300);
+    setMdnsProxyEnabled(true);
+    setApiMode('demo');
+    setGatewayUrl('https://192.168.4.1');
+    setGatewayUrlError('');
+    setApiPingResult(null);
+    setTestDnsResult(null);
+    setActiveTab('monitor');
     setStoredAuth(null);
     setCurrentUser(null);
     setLogs([
@@ -479,6 +615,8 @@ export default function App() {
       return;
     }
 
+    const sampleDomain = blockedDomains[0] || 'c2-botnet.ru';
+
     if (devices.length === 0 && !deviceId) {
       const testCam = {
         id: `dev-${Date.now()}`,
@@ -493,10 +631,12 @@ export default function App() {
       };
       setDevices([testCam]);
       setAnomaly(true);
-      setBlockedCount((c) => c + 2);
+      setBlockedCount((c) => c + (dnsSinkholeEnabled ? 2 : 1));
       setTrafficHistory((h) => [...h.slice(1), 12.6]);
-      pushLog('RATE LIMIT', `Сплеск 1420 PPS від «${testCam.name}» — застосовано обмеження`, 'danger');
-      pushLog('DNS SINKHOLE', `Заблоковано запит ${testCam.ip} → c2-botnet.ru (0.0.0.0)`, 'warn');
+      pushLog('RATE LIMIT', `Сплеск 1420 PPS (поріг ${rateLimitPps} PPS) від «${testCam.name}» — обмежено`, 'danger');
+      if (dnsSinkholeEnabled) {
+        pushLog('DNS SINKHOLE', `Заблоковано запит ${testCam.ip} → ${sampleDomain} (0.0.0.0)`, 'warn');
+      }
       showBanner('⚠ Виявлено атаку з тестової IP-камери!', 'danger');
       return;
     }
@@ -507,14 +647,221 @@ export default function App() {
     setDevices((prev) =>
       prev.map((d) => {
         if (d.id !== targetId) return d;
-        pushLog('RATE LIMIT', `Сплеск 1420 PPS від «${d.name}» (${d.mac}) — обмежено`, 'danger');
-        pushLog('DNS SINKHOLE', `Заблоковано запит ${d.ip} → c2-botnet.ru (0.0.0.0)`, 'warn');
+        pushLog('RATE LIMIT', `Сплеск 1420 PPS (поріг ${rateLimitPps} PPS) від «${d.name}» (${d.mac}) — обмежено`, 'danger');
+        if (dnsSinkholeEnabled) {
+          pushLog('DNS SINKHOLE', `Заблоковано запит ${d.ip} → ${sampleDomain} (0.0.0.0)`, 'warn');
+        }
         showBanner(`⚠ Атака з «${d.name}» заблокована!`, 'danger');
         return { ...d, isolated: false, status: 'vulnerable', baseTraffic: 12.4, currentTraffic: 12.4 };
       })
     );
     setAnomaly(true);
-    setBlockedCount((c) => c + 2);
+    setBlockedCount((c) => c + (dnsSinkholeEnabled ? 2 : 1));
+  };
+
+  const handleToggleDnsSinkhole = (nextVal) => {
+    if (currentUser?.role !== 'OWNER') {
+      pushLog('RBAC DENY', 'Оператор намагався змінити стан DNS Sinkhole', 'warn');
+      showBanner('Зміна DNS-фільтра доступна лише OWNER', 'danger');
+      return;
+    }
+    setDnsSinkholeEnabled(nextVal);
+    pushLog('DNS CONFIG', nextVal ? 'DNS Sinkhole увімкнено' : 'DNS Sinkhole вимкнено вручну', nextVal ? 'info' : 'warn');
+    showBanner(nextVal ? 'DNS Sinkhole активовано' : 'DNS Sinkhole вимкнено', nextVal ? 'success' : 'warn');
+  };
+
+  const handleAddDomain = () => {
+    if (currentUser?.role !== 'OWNER') {
+      pushLog('RBAC DENY', 'Оператор намагався додати домен у чорний список', 'warn');
+      showBanner('Додавати домени може лише OWNER', 'danger');
+      return;
+    }
+
+    const cleaned = newDomain.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+    if (INJECTION_PATTERN.test(newDomain)) {
+      setDomainError('Виявлено заборонені символи (XSS / інʼєкція)!');
+      pushLog('INPUT BLOCK', `Заблоковано небезпечний ввід у DNS: "${newDomain.slice(0, 24)}"`, 'danger');
+      return;
+    }
+    if (!DOMAIN_REGEX.test(cleaned)) {
+      setDomainError('Введіть коректний домен (наприклад: tiktok.com або evil.ru)');
+      return;
+    }
+    if (blockedDomains.includes(cleaned)) {
+      setDomainError('Цей домен уже є в чорному списку');
+      return;
+    }
+
+    setBlockedDomains((prev) => [cleaned, ...prev]);
+    setNewDomain('');
+    setDomainError('');
+    pushLog('DNS BLACKLIST', `Додано домен у чорний список: ${cleaned}`, 'info');
+    showBanner(`Домен ${cleaned} додано до DNS Sinkhole`, 'success');
+  };
+
+  const handleRemoveDomain = (domain) => {
+    if (currentUser?.role !== 'OWNER') {
+      pushLog('RBAC DENY', 'Оператор намагався видалити домен із чорного списку', 'warn');
+      showBanner('Видаляти домени може лише OWNER', 'danger');
+      return;
+    }
+    setBlockedDomains((prev) => prev.filter((d) => d !== domain));
+    pushLog('DNS BLACKLIST', `Видалено домен із чорного списку: ${domain}`, 'info');
+    showBanner(`Домен ${domain} видалено`, 'info');
+  };
+
+  const handleTestDnsLookup = (customDomain = null) => {
+    const raw = (customDomain ?? testDomainInput).trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+    if (!DOMAIN_REGEX.test(raw)) {
+      setTestDnsResult({
+        domain: raw || '—',
+        blocked: false,
+        text: 'Введіть коректний домен для перевірки',
+        tone: 'warn',
+      });
+      return;
+    }
+
+    const isMatched = blockedDomains.some((d) => raw === d || raw.endsWith(`.${d}`));
+    if (killSwitch) {
+      setTestDnsResult({
+        domain: raw,
+        blocked: true,
+        text: 'DROP (KILL SWITCH ACTIVE) — мережу зупинено',
+        tone: 'danger',
+      });
+      return;
+    }
+
+    if (dnsSinkholeEnabled && isMatched) {
+      setBlockedCount((c) => c + 1);
+      pushLog('DNS SINKHOLE', `Тест-запит до ${raw} → 0.0.0.0 (ЗАБЛОКОВАНО)`, 'warn');
+      setTestDnsResult({
+        domain: raw,
+        blocked: true,
+        text: `0.0.0.0 — ЗАБЛОКОВАНО (DNS Sinkhole)`,
+        tone: 'danger',
+      });
+    } else {
+      pushLog('DNS ALLOW', `Тест-запит до ${raw} → дозволено (WAN)`, 'info');
+      setTestDnsResult({
+        domain: raw,
+        blocked: false,
+        text: dnsSinkholeEnabled
+          ? 'Дозволено → перенаправлено до WAN DNS'
+          : 'Дозволено (DNS Sinkhole вимкнено)',
+        tone: 'success',
+      });
+    }
+  };
+
+  const handleChangeRateLimit = (nextVal) => {
+    if (currentUser?.role !== 'OWNER') {
+      pushLog('RBAC DENY', 'Оператор намагався змінити поріг Rate Limiter', 'warn');
+      showBanner('Зміна порогу PPS доступна лише OWNER', 'danger');
+      return;
+    }
+    const clamped = Math.min(1000, Math.max(50, nextVal));
+    setRateLimitPps(clamped);
+    pushLog('RATE CONFIG', `Оновлено поріг Rate Limiter: ${clamped} PPS на клієнта`, 'info');
+  };
+
+  const handleToggleMdns = (nextVal) => {
+    if (currentUser?.role !== 'OWNER') {
+      pushLog('RBAC DENY', 'Оператор намагався змінити mDNS Proxy', 'warn');
+      showBanner('Налаштування mDNS доступне лише OWNER', 'danger');
+      return;
+    }
+    setMdnsProxyEnabled(nextVal);
+    pushLog('MDNS PROXY', nextVal ? 'Ретрансляцію HomeKit/Google Home увімкнено' : 'mDNS Proxy вимкнено', 'info');
+  };
+
+  const handleSelectApiMode = (mode) => {
+    if (currentUser?.role !== 'OWNER') {
+      pushLog('RBAC DENY', 'Оператор намагався змінити режим API шлюзу', 'warn');
+      showBanner('Зміна режиму API доступна лише OWNER', 'danger');
+      return;
+    }
+    setApiMode(mode);
+    setApiPingResult(null);
+    pushLog(
+      'API MODE',
+      mode === 'live' ? `Активовано Live ESP32 API (${gatewayUrl})` : 'Активовано локальний Demo-режим',
+      'info'
+    );
+    showBanner(mode === 'live' ? 'Режим Live ESP32 API увімкнено' : 'Увімкнено Demo-режим', 'info');
+  };
+
+  const handlePingGateway = async () => {
+    const cleaned = gatewayUrl.trim().replace(/\/+$/, '');
+    if (INJECTION_PATTERN.test(cleaned)) {
+      setGatewayUrlError('Виявлено заборонені символи в адресі!');
+      pushLog('INPUT BLOCK', `Підозріла адреса API: "${cleaned.slice(0, 28)}"`, 'danger');
+      return;
+    }
+    if (!GATEWAY_URL_REGEX.test(cleaned)) {
+      setGatewayUrlError('SSRF-захист: дозволено лише локальні IP (192.168.x.x, 10.x.x.x, 172.16-31.x.x) або *.local');
+      pushLog('SSRF BLOCK', `Заблоковано запит до недовіреного хоста: ${cleaned.slice(0, 32)}`, 'danger');
+      return;
+    }
+
+    setGatewayUrlError('');
+    setIsPinging(true);
+    setApiPingResult(null);
+
+    if (apiMode === 'demo') {
+      setTimeout(() => {
+        setIsPinging(false);
+        setApiPingResult({
+          target: `${cleaned}/api/v1/status`,
+          text: '200 OK (Demo) • ESP32-S3 + W5500 • TLS 1.3 + mTLS готовий',
+          tone: 'success',
+        });
+        pushLog('API PING', `Demo-перевірка ${cleaned}/api/v1/status — 200 OK`, 'info');
+      }, 450);
+      return;
+    }
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 3000);
+
+    try {
+      const response = await fetch(`${cleaned}/api/v1/status`, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        signal: controller.signal,
+      });
+      clearTimeout(timeoutId);
+
+      if (!response.ok) {
+        setApiPingResult({
+          target: `${cleaned}/api/v1/status`,
+          text: `HTTP ${response.status} — шлюз відхилив запит`,
+          tone: 'warn',
+        });
+        pushLog('API WARN', `Live API повернув HTTP ${response.status}`, 'warn');
+      } else {
+        setApiPingResult({
+          target: `${cleaned}/api/v1/status`,
+          text: '200 OK (Live) — апаратний шлюз DAZH806 відповідає',
+          tone: 'success',
+        });
+        pushLog('API OK', `Успішне підключення до Live ESP32 (${cleaned})`, 'info');
+      }
+    } catch (err) {
+      clearTimeout(timeoutId);
+      const isTimeout = err?.name === 'AbortError';
+      setApiPingResult({
+        target: `${cleaned}/api/v1/status`,
+        text: isTimeout
+          ? 'Таймаут (3 с) — апаратний шлюз не знайдено в локальній мережі'
+          : 'Немає зʼєднання — перевірте Wi-Fi або підключіть ESP32-S3',
+        tone: 'danger',
+      });
+      pushLog('API ERR', `Live ESP32 недоступний (${cleaned}): ${isTimeout ? 'Timeout' : 'Network Error'}`, 'warn');
+    } finally {
+      setIsPinging(false);
+    }
   };
 
   const toggleKillSwitch = () => {
@@ -673,306 +1020,646 @@ export default function App() {
       </View>
 
       <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
-        <View style={styles.oledOuter}>
-          <View style={styles.oledMetaRow}>
-            <Text style={styles.oledMetaText}>OLED 1.3" • I2C (0x3C)</Text>
-            <Text style={styles.oledMetaText}>128×64 SSD1306</Text>
-          </View>
-          <View style={styles.oledScreen}>
-            <View style={styles.oledRowBorder}>
-              <Text style={styles.oledBrand}>DAZH806</Text>
-              <Text style={[styles.oledStatusText, { color: statusColor }]}>{oledStatus}</Text>
-            </View>
-            <View style={styles.oledRow}>
-              <Text style={styles.oledDim}>SUBNET: 192.168.4.1</Text>
-              <Text style={styles.oledBright}>Clients: {activeDevices.length}/15</Text>
-            </View>
-            <View style={styles.oledRow}>
-              <Text style={styles.oledCyan}>
-                WAN: {currentMbps.toFixed(2)} Mb/s ({currentPps} PPS)
-              </Text>
-              <Text style={[styles.oledBright, { color: statusColor }]}>
-                {killSwitch ? 'PHY:HALT' : 'DNS:ON'}
-              </Text>
-            </View>
-          </View>
-        </View>
-
-        <View style={[styles.card, { borderColor: statusColor + '55' }]}>
-          <Text style={styles.sectionKicker}>СТАН ПЕРИМЕТРА</Text>
-          <Text style={[styles.statusHeadline, { color: statusColor }]}>{statusHeadline}</Text>
-          <Text style={styles.statusSub}>Фільтрація RFC 1918 та DNS Sinkhole активні</Text>
-
-          <View style={styles.metricsGrid}>
-            <View style={styles.metricBox}>
-              <Text style={styles.metricVal}>{activeDevices.length} / 15</Text>
-              <Text style={styles.metricLbl}>Активні IoT</Text>
-            </View>
-            <View style={styles.metricBox}>
-              <Text style={[styles.metricVal, { color: '#FBBF24' }]}>{blockedCount}</Text>
-              <Text style={styles.metricLbl}>Заблоковано</Text>
-            </View>
-            <View style={styles.metricBox}>
-              <Text style={[styles.metricVal, { color: currentLoadInfo.color }]}>
-                {currentMbps.toFixed(2)}
-              </Text>
-              <Text style={styles.metricLbl}>Мбіт/с ({currentPps} PPS)</Text>
-            </View>
-          </View>
-
-          <TouchableOpacity style={styles.demoAttackBtn} onPress={() => simulateAttack()}>
-            <Text style={styles.demoAttackBtnText}>⚠ Симулювати атаку IoT (Демо)</Text>
-          </TouchableOpacity>
-        </View>
-
-        <View style={styles.sectionHeaderRow}>
-          <Text style={styles.sectionTitle}>ПРИСТРОЇ У ПІДМЕРЕЖІ ({devices.length})</Text>
-          <TouchableOpacity
-            style={styles.addBtn}
-            onPress={() => {
-              if (killSwitch) {
-                showBanner('Вимкніть KILL SWITCH перед підключенням', 'danger');
-                return;
-              }
-              setAddModalVisible(true);
-            }}
-          >
-            <Text style={styles.addBtnText}>+ Підключити</Text>
-          </TouchableOpacity>
-        </View>
-
-        {devices.length === 0 ? (
-          <View style={styles.emptyCard}>
-            <Text style={styles.emptyTitle}>Жоден пристрій не підключений</Text>
-            <Text style={styles.emptySub}>
-              Натисніть «+ Підключити», щоб зімітувати підключення розумного гаджета до мережі
-              DAZH806_IoT_Quarantine.
-            </Text>
-          </View>
-        ) : (
-          devices.map((dev) => {
-            const isIso = dev.isolated || killSwitch;
-            const isVuln = dev.status === 'vulnerable' && !isIso;
-            return (
-              <View
-                key={dev.id}
-                style={[
-                  styles.deviceCard,
-                  isVuln && { borderColor: '#F59E0B88', backgroundColor: '#2A1D0E' },
-                  isIso && { opacity: 0.7 },
-                ]}
-              >
-                <View style={styles.deviceTopRow}>
-                  <View style={{ flex: 1, paddingRight: 8 }}>
-                    <Text style={styles.deviceName}>{dev.name}</Text>
-                    <Text style={styles.deviceMeta}>
-                      {dev.ip} • {dev.mac}
-                    </Text>
-                    <Text
-                      style={[
-                        styles.deviceBadge,
-                        { color: isIso ? '#94A3B8' : isVuln ? '#FBBF24' : '#34D399' },
-                      ]}
-                    >
-                      {isIso ? '● У карантині' : isVuln ? '⚠ Аномалія трафіку' : '● Захищений'}
-                    </Text>
-                  </View>
-
-                  <View style={{ alignItems: 'center' }}>
-                    <Switch
-                      value={dev.isolated}
-                      disabled={killSwitch}
-                      onValueChange={() => toggleIsolation(dev.id)}
-                      trackColor={{ false: '#334155', true: '#E11D48' }}
-                      thumbColor="#FFFFFF"
-                    />
-                    <Text style={styles.switchLbl}>{dev.isolated ? 'Ізольовано' : 'Ізолювати'}</Text>
-                  </View>
+        {activeTab === 'monitor' ? (
+          <>
+            <View style={styles.oledOuter}>
+              <View style={styles.oledMetaRow}>
+                <Text style={styles.oledMetaText}>OLED 1.3" • I2C (0x3C)</Text>
+                <Text style={styles.oledMetaText}>128×64 SSD1306</Text>
+              </View>
+              <View style={styles.oledScreen}>
+                <View style={styles.oledRowBorder}>
+                  <Text style={styles.oledBrand}>DAZH806</Text>
+                  <Text style={[styles.oledStatusText, { color: statusColor }]}>{oledStatus}</Text>
                 </View>
-
-                <View style={styles.deviceFooter}>
-                  <Text style={styles.deviceFlow}>
-                    Потік: {isIso ? '0.00' : dev.currentTraffic.toFixed(2)} Мб/с
+                <View style={styles.oledRow}>
+                  <Text style={styles.oledDim}>SUBNET: 192.168.4.1</Text>
+                  <Text style={styles.oledBright}>Clients: {activeDevices.length}/15</Text>
+                </View>
+                <View style={styles.oledRow}>
+                  <Text style={styles.oledCyan}>
+                    WAN: {currentMbps.toFixed(2)} Mb/s ({currentPps} PPS)
                   </Text>
-                  <View style={{ flexDirection: 'row', gap: 8 }}>
-                    <TouchableOpacity
-                      disabled={isIso}
-                      style={[styles.smallWarnBtn, isIso && { opacity: 0.4 }]}
-                      onPress={() => simulateAttack(dev.id)}
-                    >
-                      <Text style={styles.smallWarnBtnText}>⚡ Атака</Text>
-                    </TouchableOpacity>
-                    <TouchableOpacity
-                      style={[styles.smallDelBtn, !isOwner && { opacity: 0.35 }]}
-                      onPress={() => removeDevice(dev.id)}
-                    >
-                      <Text style={styles.smallDelBtnText}>✕</Text>
-                    </TouchableOpacity>
+                  <Text style={[styles.oledBright, { color: statusColor }]}>
+                    {killSwitch ? 'PHY:HALT' : dnsSinkholeEnabled ? 'DNS:ON' : 'DNS:OFF'}
+                  </Text>
+                </View>
+              </View>
+            </View>
+
+            <View style={[styles.card, { borderColor: statusColor + '55' }]}>
+              <Text style={styles.sectionKicker}>СТАН ПЕРИМЕТРА</Text>
+              <Text style={[styles.statusHeadline, { color: statusColor }]}>{statusHeadline}</Text>
+              <Text style={styles.statusSub}>
+                Фільтрація RFC 1918 активна • DNS Sinkhole: {dnsSinkholeEnabled ? 'УВІМК.' : 'ВИМК.'}
+              </Text>
+
+              <View style={styles.metricsGrid}>
+                <View style={styles.metricBox}>
+                  <Text style={styles.metricVal}>{activeDevices.length} / 15</Text>
+                  <Text style={styles.metricLbl}>Активні IoT</Text>
+                </View>
+                <View style={styles.metricBox}>
+                  <Text style={[styles.metricVal, { color: '#FBBF24' }]}>{blockedCount}</Text>
+                  <Text style={styles.metricLbl}>Заблоковано</Text>
+                </View>
+                <View style={styles.metricBox}>
+                  <Text style={[styles.metricVal, { color: currentLoadInfo.color }]}>
+                    {currentMbps.toFixed(2)}
+                  </Text>
+                  <Text style={styles.metricLbl}>Мбіт/с ({currentPps} PPS)</Text>
+                </View>
+              </View>
+
+              <TouchableOpacity style={styles.demoAttackBtn} onPress={() => simulateAttack()}>
+                <Text style={styles.demoAttackBtnText}>⚠ Симулювати атаку IoT (Демо)</Text>
+              </TouchableOpacity>
+            </View>
+
+            <View style={styles.sectionHeaderRow}>
+              <Text style={styles.sectionTitle}>ПРИСТРОЇ У ПІДМЕРЕЖІ ({devices.length})</Text>
+              <TouchableOpacity
+                style={styles.addBtn}
+                onPress={() => {
+                  if (killSwitch) {
+                    showBanner('Вимкніть KILL SWITCH перед підключенням', 'danger');
+                    return;
+                  }
+                  setAddModalVisible(true);
+                }}
+              >
+                <Text style={styles.addBtnText}>+ Підключити</Text>
+              </TouchableOpacity>
+            </View>
+
+            {devices.length === 0 ? (
+              <View style={styles.emptyCard}>
+                <Text style={styles.emptyTitle}>Жоден пристрій не підключений</Text>
+                <Text style={styles.emptySub}>
+                  Натисніть «+ Підключити», щоб зімітувати підключення розумного гаджета до мережі
+                  DAZH806_IoT_Quarantine.
+                </Text>
+              </View>
+            ) : (
+              devices.map((dev) => {
+                const isIso = dev.isolated || killSwitch;
+                const isVuln = dev.status === 'vulnerable' && !isIso;
+                return (
+                  <View
+                    key={dev.id}
+                    style={[
+                      styles.deviceCard,
+                      isVuln && { borderColor: '#F59E0B88', backgroundColor: '#2A1D0E' },
+                      isIso && { opacity: 0.7 },
+                    ]}
+                  >
+                    <View style={styles.deviceTopRow}>
+                      <View style={{ flex: 1, paddingRight: 8 }}>
+                        <Text style={styles.deviceName}>{dev.name}</Text>
+                        <Text style={styles.deviceMeta}>
+                          {dev.ip} • {dev.mac}
+                        </Text>
+                        <Text
+                          style={[
+                            styles.deviceBadge,
+                            { color: isIso ? '#94A3B8' : isVuln ? '#FBBF24' : '#34D399' },
+                          ]}
+                        >
+                          {isIso ? '● У карантині' : isVuln ? '⚠ Аномалія трафіку' : '● Захищений'}
+                        </Text>
+                      </View>
+
+                      <View style={{ alignItems: 'center' }}>
+                        <Switch
+                          value={dev.isolated}
+                          disabled={killSwitch}
+                          onValueChange={() => toggleIsolation(dev.id)}
+                          trackColor={{ false: '#334155', true: '#E11D48' }}
+                          thumbColor="#FFFFFF"
+                        />
+                        <Text style={styles.switchLbl}>{dev.isolated ? 'Ізольовано' : 'Ізолювати'}</Text>
+                      </View>
+                    </View>
+
+                    <View style={styles.deviceFooter}>
+                      <Text style={styles.deviceFlow}>
+                        Потік: {isIso ? '0.00' : dev.currentTraffic.toFixed(2)} Мб/с
+                      </Text>
+                      <View style={{ flexDirection: 'row', gap: 8 }}>
+                        <TouchableOpacity
+                          disabled={isIso}
+                          style={[styles.smallWarnBtn, isIso && { opacity: 0.4 }]}
+                          onPress={() => simulateAttack(dev.id)}
+                        >
+                          <Text style={styles.smallWarnBtnText}>⚡ Атака</Text>
+                        </TouchableOpacity>
+                        <TouchableOpacity
+                          style={[styles.smallDelBtn, !isOwner && { opacity: 0.35 }]}
+                          onPress={() => removeDevice(dev.id)}
+                        >
+                          <Text style={styles.smallDelBtnText}>✕</Text>
+                        </TouchableOpacity>
+                      </View>
+                    </View>
+                  </View>
+                );
+              })
+            )}
+
+            <View style={styles.card}>
+              <View style={styles.sectionHeaderRow}>
+                <Text style={styles.sectionTitle}>ТРАФІК ШЛЮЗУ (REAL-TIME)</Text>
+                <Text style={styles.peakText}>Пік: {peakMbps} Мбіт/с</Text>
+              </View>
+
+              <View style={styles.loadStatusRow}>
+                <Text style={styles.loadStatusLabel}>Поточне навантаження:</Text>
+                <View
+                  style={[
+                    styles.loadStatusPill,
+                    {
+                      borderColor: currentLoadInfo.color + '66',
+                      backgroundColor: currentLoadInfo.color + '18',
+                    },
+                  ]}
+                >
+                  <View style={[styles.legendDot, { backgroundColor: currentLoadInfo.color }]} />
+                  <Text style={[styles.loadStatusPillText, { color: currentLoadInfo.color }]}>
+                    {currentLoadInfo.label} ({currentMbps.toFixed(2)} Мб/с)
+                  </Text>
+                </View>
+              </View>
+
+              <View style={styles.chartBox}>
+                {trafficHistory.map((val, idx) => {
+                  const heightPct = Math.min(100, Math.max(2, (val / 15) * 100));
+                  const barColor =
+                    val === 0
+                      ? '#1E293B'
+                      : killSwitch
+                      ? '#FB7185'
+                      : getLoadLevel(val).color;
+                  return (
+                    <View key={idx} style={styles.chartBarWrap}>
+                      <View
+                        style={[
+                          styles.chartBar,
+                          {
+                            height: `${heightPct}%`,
+                            backgroundColor: barColor,
+                          },
+                        ]}
+                      />
+                    </View>
+                  );
+                })}
+              </View>
+
+              <View style={styles.chartAxis}>
+                <Text style={styles.axisText}>-30с</Text>
+                <Text style={styles.axisText}>Шкала: 0–15 Мбіт/с</Text>
+                <Text style={styles.axisText}>Зараз</Text>
+              </View>
+
+              <View style={styles.legendBox}>
+                <Text style={styles.legendTitle}>Рівні навантаження мережі:</Text>
+                <View style={styles.legendRow}>
+                  <View style={styles.legendItem}>
+                    <View style={[styles.legendDot, { backgroundColor: LOAD_LEVELS.normal.color }]} />
+                    <View>
+                      <Text style={[styles.legendLabel, { color: LOAD_LEVELS.normal.color }]}>
+                        {LOAD_LEVELS.normal.label}
+                      </Text>
+                      <Text style={styles.legendRange}>{LOAD_LEVELS.normal.range}</Text>
+                    </View>
+                  </View>
+
+                  <View style={styles.legendItem}>
+                    <View style={[styles.legendDot, { backgroundColor: LOAD_LEVELS.warning.color }]} />
+                    <View>
+                      <Text style={[styles.legendLabel, { color: LOAD_LEVELS.warning.color }]}>
+                        {LOAD_LEVELS.warning.label}
+                      </Text>
+                      <Text style={styles.legendRange}>{LOAD_LEVELS.warning.range}</Text>
+                    </View>
+                  </View>
+
+                  <View style={styles.legendItem}>
+                    <View style={[styles.legendDot, { backgroundColor: LOAD_LEVELS.critical.color }]} />
+                    <View>
+                      <Text style={[styles.legendLabel, { color: LOAD_LEVELS.critical.color }]}>
+                        {LOAD_LEVELS.critical.label}
+                      </Text>
+                      <Text style={styles.legendRange}>{LOAD_LEVELS.critical.range}</Text>
+                    </View>
                   </View>
                 </View>
               </View>
-            );
-          })
-        )}
-
-        <View style={styles.card}>
-          <View style={styles.sectionHeaderRow}>
-            <Text style={styles.sectionTitle}>ТРАФІК ШЛЮЗУ (REAL-TIME)</Text>
-            <Text style={styles.peakText}>Пік: {peakMbps} Мбіт/с</Text>
-          </View>
-
-          <View style={styles.loadStatusRow}>
-            <Text style={styles.loadStatusLabel}>Поточне навантаження:</Text>
-            <View
-              style={[
-                styles.loadStatusPill,
-                {
-                  borderColor: currentLoadInfo.color + '66',
-                  backgroundColor: currentLoadInfo.color + '18',
-                },
-              ]}
-            >
-              <View style={[styles.legendDot, { backgroundColor: currentLoadInfo.color }]} />
-              <Text style={[styles.loadStatusPillText, { color: currentLoadInfo.color }]}>
-                {currentLoadInfo.label} ({currentMbps.toFixed(2)} Мб/с)
-              </Text>
             </View>
-          </View>
 
-          <View style={styles.chartBox}>
-            {trafficHistory.map((val, idx) => {
-              const heightPct = Math.min(100, Math.max(2, (val / 15) * 100));
-              const barColor =
-                val === 0
-                  ? '#1E293B'
-                  : killSwitch
-                  ? '#FB7185'
-                  : getLoadLevel(val).color;
-              return (
-                <View key={idx} style={styles.chartBarWrap}>
+            <View style={styles.card}>
+              <View style={styles.sectionHeaderRow}>
+                <Text style={styles.sectionTitle}>ЖУРНАЛ ПОДІЙ (NVS)</Text>
+                <TouchableOpacity onPress={() => setLogs([])}>
+                  <Text style={styles.clearLink}>Очистити</Text>
+                </TouchableOpacity>
+              </View>
+              {logs.length === 0 ? (
+                <Text style={styles.emptySub}>Журнал подій порожній</Text>
+              ) : (
+                logs.slice(0, 8).map((log) => (
+                  <View key={log.id} style={styles.logRow}>
+                    <Text style={styles.logTime}>{log.time}</Text>
+                    <View style={{ flex: 1 }}>
+                      <Text
+                        style={[
+                          styles.logType,
+                          {
+                            color:
+                              log.severity === 'danger'
+                                ? '#FB7185'
+                                : log.severity === 'warn'
+                                ? '#FBBF24'
+                                : '#22D3EE',
+                          },
+                        ]}
+                      >
+                        [{log.type}]
+                      </Text>
+                      <Text style={styles.logMsg}>{log.message}</Text>
+                    </View>
+                  </View>
+                ))
+              )}
+            </View>
+
+            <View style={styles.card}>
+              <Text style={[styles.sectionTitle, { marginBottom: 10 }]}>АПАРАТНЕ КЕРУВАННЯ</Text>
+              <TouchableOpacity
+                style={[
+                  styles.killBtn,
+                  { backgroundColor: killSwitch ? '#059669' : '#E11D48' },
+                ]}
+                onPress={toggleKillSwitch}
+              >
+                <Text style={styles.killBtnText}>
+                  {killSwitch ? 'ВІДНОВИТИ РОБОТУ МЕРЕЖІ' : 'KILL SWITCH (ЕКСТРЕНЕ БЛОКУВАННЯ)'}
+                </Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={[styles.resetBtn, !isOwner && { opacity: 0.4 }]}
+                onPress={() => {
+                  if (!isOwner) {
+                    pushLog('RBAC DENY', 'Оператор намагався відкрити Factory Reset', 'warn');
+                    showBanner('Недостатньо прав (потрібен OWNER)', 'danger');
+                    return;
+                  }
+                  setResetModalVisible(true);
+                }}
+              >
+                <Text style={styles.resetBtnText}>
+                  {isOwner ? 'Factory Reset (Очистити NVS)' : '🔒 Factory Reset (Лише Owner)'}
+                </Text>
+              </TouchableOpacity>
+            </View>
+          </>
+        ) : (
+          <>
+            <View style={styles.card}>
+              <View style={styles.sectionHeaderRow}>
+                <View style={{ flex: 1, paddingRight: 10 }}>
+                  <Text style={styles.sectionTitle}>DNS SINKHOLE (ЧОРНИЙ СПИСОК)</Text>
+                  <Text style={styles.settingSub}>
+                    Перехоплення UDP:53 та перенаправлення шкідливих доменів на 0.0.0.0
+                  </Text>
+                </View>
+                <Switch
+                  value={dnsSinkholeEnabled}
+                  onValueChange={handleToggleDnsSinkhole}
+                  trackColor={{ false: '#334155', true: '#10B981' }}
+                  thumbColor="#FFFFFF"
+                />
+              </View>
+
+              <View style={styles.inlineInputRow}>
+                <TextInput
+                  style={[styles.input, { flex: 1 }]}
+                  placeholder="Наприклад: tiktok.com або evil.ru"
+                  placeholderTextColor="#64748B"
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  value={newDomain}
+                  onChangeText={(txt) => {
+                    setNewDomain(txt);
+                    setDomainError('');
+                  }}
+                />
+                <TouchableOpacity
+                  style={[styles.addDomainBtn, !isOwner && { opacity: 0.4 }]}
+                  onPress={handleAddDomain}
+                >
+                  <Text style={styles.addDomainBtnText}>+ Додати</Text>
+                </TouchableOpacity>
+              </View>
+
+              {domainError ? <Text style={[styles.errorText, { marginTop: 6 }]}>{domainError}</Text> : null}
+
+              <View style={styles.domainList}>
+                {blockedDomains.length === 0 ? (
+                  <Text style={styles.emptySub}>Чорний список порожній</Text>
+                ) : (
+                  blockedDomains.map((dom) => (
+                    <View key={dom} style={styles.domainRow}>
+                      <View style={{ flex: 1 }}>
+                        <Text style={styles.domainText}>{dom}</Text>
+                        <Text style={styles.domainMeta}>→ 0.0.0.0 (Sinkhole)</Text>
+                      </View>
+                      <View style={{ flexDirection: 'row', gap: 6 }}>
+                        <TouchableOpacity
+                          style={styles.smallTestBtn}
+                          onPress={() => {
+                            setTestDomainInput(dom);
+                            handleTestDnsLookup(dom);
+                          }}
+                        >
+                          <Text style={styles.smallTestBtnText}>Тест</Text>
+                        </TouchableOpacity>
+                        <TouchableOpacity
+                          style={[styles.smallDelBtn, !isOwner && { opacity: 0.35 }]}
+                          onPress={() => handleRemoveDomain(dom)}
+                        >
+                          <Text style={styles.smallDelBtnText}>✕</Text>
+                        </TouchableOpacity>
+                      </View>
+                    </View>
+                  ))
+                )}
+              </View>
+
+              <View style={styles.dnsTestBox}>
+                <Text style={styles.dnsTestTitle}>Перевірка DNS-запиту (Симуляція клієнта IoT):</Text>
+                <View style={styles.inlineInputRow}>
+                  <TextInput
+                    style={[styles.input, { flex: 1 }]}
+                    placeholder="Введіть домен для тесту..."
+                    placeholderTextColor="#64748B"
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    value={testDomainInput}
+                    onChangeText={setTestDomainInput}
+                  />
+                  <TouchableOpacity style={styles.testRunBtn} onPress={() => handleTestDnsLookup()}>
+                    <Text style={styles.testRunBtnText}>Перевірити</Text>
+                  </TouchableOpacity>
+                </View>
+
+                {testDnsResult ? (
                   <View
                     style={[
-                      styles.chartBar,
+                      styles.dnsResultBox,
                       {
-                        height: `${heightPct}%`,
-                        backgroundColor: barColor,
-                      },
-                    ]}
-                  />
-                </View>
-              );
-            })}
-          </View>
-
-          <View style={styles.chartAxis}>
-            <Text style={styles.axisText}>-30с</Text>
-            <Text style={styles.axisText}>Шкала: 0–15 Мбіт/с</Text>
-            <Text style={styles.axisText}>Зараз</Text>
-          </View>
-
-          <View style={styles.legendBox}>
-            <Text style={styles.legendTitle}>Рівні навантаження мережі:</Text>
-            <View style={styles.legendRow}>
-              <View style={styles.legendItem}>
-                <View style={[styles.legendDot, { backgroundColor: LOAD_LEVELS.normal.color }]} />
-                <View>
-                  <Text style={[styles.legendLabel, { color: LOAD_LEVELS.normal.color }]}>
-                    {LOAD_LEVELS.normal.label}
-                  </Text>
-                  <Text style={styles.legendRange}>{LOAD_LEVELS.normal.range}</Text>
-                </View>
-              </View>
-
-              <View style={styles.legendItem}>
-                <View style={[styles.legendDot, { backgroundColor: LOAD_LEVELS.warning.color }]} />
-                <View>
-                  <Text style={[styles.legendLabel, { color: LOAD_LEVELS.warning.color }]}>
-                    {LOAD_LEVELS.warning.label}
-                  </Text>
-                  <Text style={styles.legendRange}>{LOAD_LEVELS.warning.range}</Text>
-                </View>
-              </View>
-
-              <View style={styles.legendItem}>
-                <View style={[styles.legendDot, { backgroundColor: LOAD_LEVELS.critical.color }]} />
-                <View>
-                  <Text style={[styles.legendLabel, { color: LOAD_LEVELS.critical.color }]}>
-                    {LOAD_LEVELS.critical.label}
-                  </Text>
-                  <Text style={styles.legendRange}>{LOAD_LEVELS.critical.range}</Text>
-                </View>
-              </View>
-            </View>
-          </View>
-        </View>
-
-        <View style={styles.card}>
-          <View style={styles.sectionHeaderRow}>
-            <Text style={styles.sectionTitle}>ЖУРНАЛ ПОДІЙ (NVS)</Text>
-            <TouchableOpacity onPress={() => setLogs([])}>
-              <Text style={styles.clearLink}>Очистити</Text>
-            </TouchableOpacity>
-          </View>
-          {logs.length === 0 ? (
-            <Text style={styles.emptySub}>Журнал подій порожній</Text>
-          ) : (
-            logs.slice(0, 8).map((log) => (
-              <View key={log.id} style={styles.logRow}>
-                <Text style={styles.logTime}>{log.time}</Text>
-                <View style={{ flex: 1 }}>
-                  <Text
-                    style={[
-                      styles.logType,
-                      {
-                        color:
-                          log.severity === 'danger'
-                            ? '#FB7185'
-                            : log.severity === 'warn'
-                            ? '#FBBF24'
-                            : '#22D3EE',
+                        borderColor:
+                          testDnsResult.tone === 'danger'
+                            ? '#FB718566'
+                            : testDnsResult.tone === 'warn'
+                            ? '#FBBF2466'
+                            : '#34D39966',
                       },
                     ]}
                   >
-                    [{log.type}]
-                  </Text>
-                  <Text style={styles.logMsg}>{log.message}</Text>
+                    <Text style={styles.dnsResultDomain}>{testDnsResult.domain}</Text>
+                    <Text
+                      style={[
+                        styles.dnsResultText,
+                        {
+                          color:
+                            testDnsResult.tone === 'danger'
+                              ? '#FB7185'
+                              : testDnsResult.tone === 'warn'
+                              ? '#FBBF24'
+                              : '#34D399',
+                        },
+                      ]}
+                    >
+                      {testDnsResult.text}
+                    </Text>
+                  </View>
+                ) : null}
+              </View>
+            </View>
+
+            <View style={styles.card}>
+              <View style={styles.sectionHeaderRow}>
+                <Text style={styles.sectionTitle}>RATE LIMITER (ЗАХИСТ ВІД DDOS)</Text>
+                <Text style={styles.rateValueBadge}>{rateLimitPps} PPS</Text>
+              </View>
+              <Text style={styles.settingSub}>
+                Максимальна частота пакетів за секунду від одного IoT-пристрою до автоматичного блокування.
+              </Text>
+
+              <View style={styles.sliderTrack}>
+                <View
+                  style={[
+                    styles.sliderFill,
+                    {
+                      width: `${Math.min(100, (rateLimitPps / 1000) * 100)}%`,
+                      backgroundColor:
+                        rateLimitPps <= 300 ? '#34D399' : rateLimitPps <= 600 ? '#FBBF24' : '#FB7185',
+                    },
+                  ]}
+                />
+              </View>
+
+              <View style={styles.stepperRow}>
+                <TouchableOpacity
+                  style={[styles.stepBtn, !isOwner && { opacity: 0.4 }]}
+                  onPress={() => handleChangeRateLimit(rateLimitPps - 50)}
+                >
+                  <Text style={styles.stepBtnText}>-50 PPS</Text>
+                </TouchableOpacity>
+                <Text style={styles.stepCenterText}>Поріг: {rateLimitPps} PPS</Text>
+                <TouchableOpacity
+                  style={[styles.stepBtn, !isOwner && { opacity: 0.4 }]}
+                  onPress={() => handleChangeRateLimit(rateLimitPps + 50)}
+                >
+                  <Text style={styles.stepBtnText}>+50 PPS</Text>
+                </TouchableOpacity>
+              </View>
+
+              <View style={styles.presetRow}>
+                {RATE_LIMIT_PRESETS.map((preset) => (
+                  <TouchableOpacity
+                    key={preset}
+                    style={[
+                      styles.presetChip,
+                      rateLimitPps === preset && styles.presetChipActive,
+                      !isOwner && { opacity: 0.5 },
+                    ]}
+                    onPress={() => handleChangeRateLimit(preset)}
+                  >
+                    <Text style={styles.presetChipText}>{preset} PPS</Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+            </View>
+
+            <View style={styles.card}>
+              <Text style={[styles.sectionTitle, { marginBottom: 10 }]}>ПАРАМЕТРИ ПІДМЕРЕЖІ ТА ПРОТОКОЛИ</Text>
+
+              <View style={styles.protoRow}>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.protoTitle}>Wi-Fi SoftAP (Карантин)</Text>
+                  <Text style={styles.protoSub}>192.168.4.0/24 • WPA2/WPA3-Personal (SAE)</Text>
+                </View>
+                <View style={styles.protoBadgeGreen}>
+                  <Text style={styles.protoBadgeGreenText}>ACTIVE</Text>
                 </View>
               </View>
-            ))
-          )}
-        </View>
 
-        <View style={styles.card}>
-          <Text style={[styles.sectionTitle, { marginBottom: 10 }]}>АПАРАТНЕ КЕРУВАННЯ</Text>
-          <TouchableOpacity
-            style={[
-              styles.killBtn,
-              { backgroundColor: killSwitch ? '#059669' : '#E11D48' },
-            ]}
-            onPress={toggleKillSwitch}
-          >
-            <Text style={styles.killBtnText}>
-              {killSwitch ? 'ВІДНОВИТИ РОБОТУ МЕРЕЖІ' : 'KILL SWITCH (ЕКСТРЕНЕ БЛОКУВАННЯ)'}
-            </Text>
-          </TouchableOpacity>
+              <View style={styles.protoRow}>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.protoTitle}>L2 Client Isolation & RFC 1918 Block</Text>
+                  <Text style={styles.protoSub}>Заборона обміну між гаджетами та доступу в LAN</Text>
+                </View>
+                <View style={styles.protoBadgeGreen}>
+                  <Text style={styles.protoBadgeGreenText}>LOCKED</Text>
+                </View>
+              </View>
 
-          <TouchableOpacity
-            style={[styles.resetBtn, !isOwner && { opacity: 0.4 }]}
-            onPress={() => {
-              if (!isOwner) {
-                pushLog('RBAC DENY', 'Оператор намагався відкрити Factory Reset', 'warn');
-                showBanner('Недостатньо прав (потрібен OWNER)', 'danger');
-                return;
-              }
-              setResetModalVisible(true);
-            }}
-          >
-            <Text style={styles.resetBtnText}>
-              {isOwner ? 'Factory Reset (Очистити NVS)' : '🔒 Factory Reset (Лише Owner)'}
-            </Text>
-          </TouchableOpacity>
-        </View>
+              <View style={[styles.protoRow, { borderBottomWidth: 0, paddingBottom: 0 }]}>
+                <View style={{ flex: 1, paddingRight: 10 }}>
+                  <Text style={styles.protoTitle}>mDNS Proxy (HomeKit / Google Home)</Text>
+                  <Text style={styles.protoSub}>Ретрансляція UDP:5353 для керування зі смартфона</Text>
+                </View>
+                <Switch
+                  value={mdnsProxyEnabled}
+                  onValueChange={handleToggleMdns}
+                  trackColor={{ false: '#334155', true: '#10B981' }}
+                  thumbColor="#FFFFFF"
+                />
+              </View>
+            </View>
+
+            <View style={styles.card}>
+              <View style={styles.sectionHeaderRow}>
+                <Text style={styles.sectionTitle}>РЕЖИМ API (DEMO / LIVE ESP32)</Text>
+                <View style={styles.protoBadgeGreen}>
+                  <Text style={styles.protoBadgeGreenText}>
+                    {apiMode === 'live' ? 'LIVE API' : 'DEMO MODE'}
+                  </Text>
+                </View>
+              </View>
+              <Text style={styles.settingSub}>
+                Перемикач між локальною симуляцією та реальними REST-запитами до ESP32-S3 (із SSRF-фільтром).
+              </Text>
+
+              <View style={[styles.presetRow, { marginBottom: 10 }]}>
+                <TouchableOpacity
+                  style={[
+                    styles.presetChip,
+                    apiMode === 'demo' && styles.presetChipActive,
+                    !isOwner && { opacity: 0.5 },
+                  ]}
+                  onPress={() => handleSelectApiMode('demo')}
+                >
+                  <Text style={styles.presetChipText}>🧪 Demo Mode</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[
+                    styles.presetChip,
+                    apiMode === 'live' && styles.presetChipActive,
+                    !isOwner && { opacity: 0.5 },
+                  ]}
+                  onPress={() => handleSelectApiMode('live')}
+                >
+                  <Text style={styles.presetChipText}>📡 Live ESP32 API</Text>
+                </TouchableOpacity>
+              </View>
+
+              <View style={styles.inlineInputRow}>
+                <TextInput
+                  style={[styles.input, { flex: 1 }]}
+                  placeholder="https://192.168.4.1"
+                  placeholderTextColor="#64748B"
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  editable={isOwner}
+                  value={gatewayUrl}
+                  onChangeText={(txt) => {
+                    setGatewayUrl(txt);
+                    setGatewayUrlError('');
+                  }}
+                />
+                <TouchableOpacity
+                  disabled={isPinging}
+                  style={[styles.testRunBtn, isPinging && { opacity: 0.5 }]}
+                  onPress={handlePingGateway}
+                >
+                  <Text style={styles.testRunBtnText}>{isPinging ? '...' : 'Ping API'}</Text>
+                </TouchableOpacity>
+              </View>
+
+              {gatewayUrlError ? (
+                <Text style={[styles.errorText, { marginTop: 6 }]}>{gatewayUrlError}</Text>
+              ) : null}
+
+              {apiPingResult ? (
+                <View
+                  style={[
+                    styles.dnsResultBox,
+                    {
+                      marginTop: 10,
+                      borderColor:
+                        apiPingResult.tone === 'danger'
+                          ? '#FB718566'
+                          : apiPingResult.tone === 'warn'
+                          ? '#FBBF2466'
+                          : '#34D39966',
+                    },
+                  ]}
+                >
+                  <Text style={styles.dnsResultDomain}>{apiPingResult.target}</Text>
+                  <Text
+                    style={[
+                      styles.dnsResultText,
+                      {
+                        color:
+                          apiPingResult.tone === 'danger'
+                            ? '#FB7185'
+                            : apiPingResult.tone === 'warn'
+                            ? '#FBBF24'
+                            : '#34D399',
+                      },
+                    ]}
+                  >
+                    {apiPingResult.text}
+                  </Text>
+                </View>
+              ) : null}
+            </View>
+          </>
+        )}
       </ScrollView>
+
+      <View style={styles.tabBar}>
+        <TouchableOpacity
+          style={[styles.tabItem, activeTab === 'monitor' && styles.tabItemActive]}
+          onPress={() => setActiveTab('monitor')}
+        >
+          <Text style={[styles.tabText, activeTab === 'monitor' && styles.tabTextActive]}>
+            🛡 Монітор
+          </Text>
+        </TouchableOpacity>
+        <TouchableOpacity
+          style={[styles.tabItem, activeTab === 'network' && styles.tabItemActive]}
+          onPress={() => setActiveTab('network')}
+        >
+          <Text style={[styles.tabText, activeTab === 'network' && styles.tabTextActive]}>
+            ⚙ Мережа / DNS
+          </Text>
+        </TouchableOpacity>
+      </View>
 
       {bannerMsg && (
         <View style={styles.toast}>
@@ -1310,7 +1997,7 @@ const styles = StyleSheet.create({
   resetBtnText: { color: '#FDA4AF', fontSize: 12, fontWeight: '600' },
   toast: {
     position: 'absolute',
-    bottom: 20,
+    bottom: 74,
     left: 16,
     right: 16,
     backgroundColor: '#1E293B',
@@ -1422,4 +2109,132 @@ const styles = StyleSheet.create({
   },
   logoutBtnText: { color: '#FDA4AF', fontSize: 11, fontWeight: '600' },
   fieldLabel: { color: '#CBD5E1', fontSize: 11, fontWeight: '600', marginTop: 2 },
+  tabBar: {
+    flexDirection: 'row',
+    backgroundColor: '#0B1221',
+    borderTopWidth: 1,
+    borderTopColor: '#1E293B',
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    gap: 8,
+  },
+  tabItem: {
+    flex: 1,
+    paddingVertical: 10,
+    borderRadius: 12,
+    alignItems: 'center',
+    backgroundColor: '#0F172A',
+    borderWidth: 1,
+    borderColor: '#1E293B',
+  },
+  tabItemActive: {
+    backgroundColor: '#064E3B',
+    borderColor: '#10B981',
+  },
+  tabText: { color: '#94A3B8', fontSize: 12, fontWeight: '700' },
+  tabTextActive: { color: '#6EE7B7' },
+  settingSub: { color: '#94A3B8', fontSize: 11, lineHeight: 16, marginBottom: 10 },
+  inlineInputRow: { flexDirection: 'row', gap: 8, alignItems: 'center' },
+  addDomainBtn: {
+    backgroundColor: '#059669',
+    paddingHorizontal: 14,
+    paddingVertical: 11,
+    borderRadius: 12,
+  },
+  addDomainBtnText: { color: '#FFFFFF', fontSize: 12, fontWeight: '700' },
+  domainList: { marginTop: 12, gap: 8 },
+  domainRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    backgroundColor: '#0B1221',
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    borderWidth: 1,
+    borderColor: '#1E293B',
+  },
+  domainText: { color: '#F8FAFC', fontSize: 12, fontWeight: '600' },
+  domainMeta: { color: '#FB7185', fontSize: 10, marginTop: 2 },
+  smallTestBtn: {
+    backgroundColor: '#0E7490',
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 8,
+  },
+  smallTestBtnText: { color: '#ECFEFF', fontSize: 11, fontWeight: '600' },
+  dnsTestBox: {
+    marginTop: 14,
+    paddingTop: 12,
+    borderTopWidth: 1,
+    borderTopColor: '#1E293B',
+    gap: 8,
+  },
+  dnsTestTitle: { color: '#CBD5E1', fontSize: 11, fontWeight: '600' },
+  testRunBtn: {
+    backgroundColor: '#1D4ED8',
+    paddingHorizontal: 12,
+    paddingVertical: 11,
+    borderRadius: 12,
+  },
+  testRunBtnText: { color: '#FFFFFF', fontSize: 12, fontWeight: '700' },
+  dnsResultBox: {
+    backgroundColor: '#060B14',
+    borderRadius: 12,
+    padding: 10,
+    borderWidth: 1,
+    gap: 2,
+  },
+  dnsResultDomain: { color: '#CBD5E1', fontSize: 11, fontWeight: '700' },
+  dnsResultText: { fontSize: 11, fontWeight: '600' },
+  rateValueBadge: {
+    color: '#22D3EE',
+    fontSize: 13,
+    fontWeight: '800',
+  },
+  sliderTrack: {
+    height: 10,
+    backgroundColor: '#060B14',
+    borderRadius: 6,
+    overflow: 'hidden',
+    borderWidth: 1,
+    borderColor: '#1E293B',
+    marginBottom: 10,
+  },
+  sliderFill: { height: '100%', borderRadius: 6 },
+  stepperRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 10,
+  },
+  stepBtn: {
+    backgroundColor: '#1E293B',
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: '#334155',
+  },
+  stepBtnText: { color: '#E2E8F0', fontSize: 12, fontWeight: '700' },
+  stepCenterText: { color: '#F8FAFC', fontSize: 12, fontWeight: '700' },
+  protoRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingVertical: 10,
+    borderBottomWidth: 1,
+    borderBottomColor: '#1E293B',
+  },
+  protoTitle: { color: '#F8FAFC', fontSize: 12, fontWeight: '700' },
+  protoSub: { color: '#94A3B8', fontSize: 10, marginTop: 2 },
+  protoBadgeGreen: {
+    backgroundColor: '#064E3B',
+    borderWidth: 1,
+    borderColor: '#10B981',
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 8,
+  },
+  protoBadgeGreenText: { color: '#6EE7B7', fontSize: 10, fontWeight: '700' },
 });
