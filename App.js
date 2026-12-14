@@ -49,16 +49,26 @@ const getTimeStr = () => {
 };
 
 const generateMac = () => {
-  const prefixes = ['A4:CF:12', '24:6F:28', '5C:CF:7F', '84:CC:A8', 'DC:4F:22'];
+  const prefixes = ['A4:CF:12', '24:6F:28', '5C:CF:7F', '84:CC:A8'];
   const prefix = prefixes[Math.floor(Math.random() * prefixes.length)];
   const hex = () => Math.floor(Math.random() * 256).toString(16).padStart(2, '0').toUpperCase();
   return `${prefix}:${hex()}:${hex()}:${hex()}`;
 };
 
-const STORE_AUTH_KEY = 'dazh806_auth_v1';
-const STORE_LOCKOUT_KEY = 'dazh806_lockout_v1';
+const STORE_AUTH_KEY = 'dazh806_auth_v2';
+const STORE_LOCKOUT_KEY = 'dazh806_lockout_v2';
 const SESSION_IDLE_TIMEOUT_SEC = 60;
-const WEAK_PINS = new Set(['0000', '1111', '2222', '1234', '4321', '9999']);
+const KDF_ITERATIONS = 2000;
+const WEAK_PINS = new Set([
+  '000000',
+  '111111',
+  '222222',
+  '123456',
+  '654321',
+  '999999',
+  '123123',
+  '012345',
+]);
 
 const SHA256_K = [
   0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -166,17 +176,34 @@ const generateSaltHex = () => {
     .join('');
 };
 
-const hashPinSha256 = (pin, salt) => sha256Hex(`${salt}:${String(pin)}`);
+const hashPinKdf = (pin, salt, iterations = KDF_ITERATIONS) => {
+  let digest = sha256Hex(`${salt}:${String(pin)}:dazh806_kdf_v2`);
+  for (let i = 1; i < iterations; i++) {
+    digest = sha256Hex(`${digest}:${salt}:${i}`);
+  }
+  return digest;
+};
+
+const constantTimeEqual = (a, b) => {
+  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) {
+    return false;
+  }
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+};
 
 const safeStoreGet = async (key) => {
   try {
     if (SecureStore && typeof SecureStore.getItemAsync === 'function') {
       const raw = await SecureStore.getItemAsync(key);
-      if (raw) return JSON.parse(raw);
+      return { value: raw ? JSON.parse(raw) : null, fallback: false };
     }
   } catch {
   }
-  return memoryFallbackStore[key] || null;
+  return { value: memoryFallbackStore[key] || null, fallback: true };
 };
 
 const safeStoreSet = async (key, value) => {
@@ -184,9 +211,11 @@ const safeStoreSet = async (key, value) => {
   try {
     if (SecureStore && typeof SecureStore.setItemAsync === 'function') {
       await SecureStore.setItemAsync(key, JSON.stringify(value));
+      return { fallback: false };
     }
   } catch {
   }
+  return { fallback: true };
 };
 
 const safeStoreDelete = async (key) => {
@@ -194,21 +223,27 @@ const safeStoreDelete = async (key) => {
   try {
     if (SecureStore && typeof SecureStore.deleteItemAsync === 'function') {
       await SecureStore.deleteItemAsync(key);
+      return { fallback: false };
     }
   } catch {
   }
+  return { fallback: true };
 };
 
 const SAFE_DEVICE_NAME_REGEX = /^[a-zA-Zа-яА-ЯіІїЇєЄґҐ0-9\s\-_()]{2,32}$/;
 const INJECTION_PATTERN = /(<|>|script|select|drop|;|'|\"|\.\.\/)/i;
 const DOMAIN_REGEX = /^(?!-)[a-zA-Z0-9-]{1,63}(?<!-)(\.[a-zA-Z0-9-]{1,63})*\.[a-zA-Z]{2,}$/;
-const GATEWAY_URL_REGEX = /^https?:\/\/((192\.168|10\.\d{1,3}|172\.(1[6-9]|2\d|3[0-1]))\.\d{1,3}\.\d{1,3}|[a-zA-Z0-9-]+\.local)(:\d{1,5})?$/;
+const OCTET = '(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)';
+const GATEWAY_URL_REGEX = new RegExp(
+  `^https:\\/\\/((192\\.168\\.${OCTET}\\.${OCTET})|(10\\.${OCTET}\\.${OCTET}\\.${OCTET})|(172\\.(?:1[6-9]|2\\d|3[0-1])\\.${OCTET}\\.${OCTET})|([a-zA-Z0-9-]+\\.local))(:(443|8443))?$`
+);
 const DEFAULT_BLOCKED_DOMAINS = ['c2-botnet.ru', 'telemetry.iot-cloud.cn', 'ads-tracker.xyz'];
 const RATE_LIMIT_PRESETS = [150, 300, 500, 1000];
 
 export default function App() {
   const [isBooting, setIsBooting] = useState(true);
   const [storedAuth, setStoredAuth] = useState(null);
+  const [storageWarning, setStorageWarning] = useState(false);
   const [setupOwnerPin, setSetupOwnerPin] = useState('');
   const [setupOperatorPin, setSetupOperatorPin] = useState('');
   const [setupError, setSetupError] = useState('');
@@ -260,19 +295,30 @@ export default function App() {
   useEffect(() => {
     let mounted = true;
     const bootstrap = async () => {
-      const savedAuth = await safeStoreGet(STORE_AUTH_KEY);
-      const savedLockout = await safeStoreGet(STORE_LOCKOUT_KEY);
+      const authRes = await safeStoreGet(STORE_AUTH_KEY);
+      const lockRes = await safeStoreGet(STORE_LOCKOUT_KEY);
       if (!mounted) return;
-      if (savedAuth) {
-        setStoredAuth(savedAuth);
+      if (authRes.fallback || lockRes.fallback) {
+        setStorageWarning(true);
+        pushLog('STORAGE WARN', 'Апаратний Keystore недоступний — активний резервний режим RAM', 'warn');
       }
-      if (savedLockout) {
-        const remaining = Math.ceil((savedLockout.lockoutUntil - Date.now()) / 1000);
-        if (remaining > 0) {
-          setLockoutSeconds(remaining);
-          setAuthError(`Вхід заблоковано ще на ${remaining} с (захист Brute-force).`);
+      if (authRes.value) {
+        setStoredAuth(authRes.value);
+      }
+      if (lockRes.value) {
+        const now = Date.now();
+        if (lockRes.value.lockedAt && now < lockRes.value.lockedAt) {
+          setLockoutSeconds(60);
+          setAuthError('Виявлено зміну системного годинника! Блокування подовжено на 60 с.');
+          pushLog('CLOCK TAMPER', 'Зафіксовано відкат системного часу під час блокування', 'danger');
         } else {
-          setFailedAttempts(savedLockout.failedAttempts || 0);
+          const remaining = Math.ceil((lockRes.value.lockoutUntil - now) / 1000);
+          if (remaining > 0) {
+            setLockoutSeconds(Math.min(60, remaining));
+            setAuthError(`Вхід заблоковано ще на ${Math.min(60, remaining)} с (захист Brute-force).`);
+          } else {
+            setFailedAttempts(lockRes.value.failedAttempts || 0);
+          }
         }
       }
       setIsBooting(false);
@@ -389,12 +435,12 @@ export default function App() {
     const owner = setupOwnerPin.trim();
     const operator = setupOperatorPin.trim();
 
-    if (!/^\d{4}$/.test(owner) || !/^\d{4}$/.test(operator)) {
-      setSetupError('Обидва PIN-коди мають складатися рівно з 4 цифр');
+    if (!/^\d{6}$/.test(owner) || !/^\d{6}$/.test(operator)) {
+      setSetupError('Обидва PIN-коди мають складатися рівно з 6 цифр');
       return;
     }
-    if (WEAK_PINS.has(owner) || WEAK_PINS.has(operator)) {
-      setSetupError('Занадто слабкий PIN-код (заборонено 0000, 1234, 1111 тощо)');
+    if (WEAK_PINS.has(owner) || WEAK_PINS.has(operator) || /^(\d)\1{5}$/.test(owner) || /^(\d)\1{5}$/.test(operator)) {
+      setSetupError('Занадто слабкий PIN-код (заборонено 000000, 123456, однакові цифри тощо)');
       return;
     }
     if (owner === operator) {
@@ -403,31 +449,36 @@ export default function App() {
     }
 
     const salt = generateSaltHex();
-    const ownerHash = hashPinSha256(owner, salt);
-    const operatorHash = hashPinSha256(operator, salt);
+    const ownerHash = hashPinKdf(owner, salt, KDF_ITERATIONS);
+    const operatorHash = hashPinKdf(operator, salt, KDF_ITERATIONS);
 
-    const authPayload = { salt, ownerHash, operatorHash };
-    await safeStoreSet(STORE_AUTH_KEY, authPayload);
+    const authPayload = { salt, iterations: KDF_ITERATIONS, ownerHash, operatorHash };
+    const saveRes = await safeStoreSet(STORE_AUTH_KEY, authPayload);
+    if (saveRes.fallback) {
+      setStorageWarning(true);
+      pushLog('STORAGE WARN', 'Секрети збережено в RAM (Keystore недоступний)', 'warn');
+    }
     setStoredAuth(authPayload);
     setSetupOwnerPin('');
     setSetupOperatorPin('');
     setSetupError('');
-    pushLog('PROVISIONING', 'Згенеровано сіль та збережено SHA-256 хеші у SecureStore', 'info');
+    pushLog('PROVISIONING', `Згенеровано сіль та збережено KDF (${KDF_ITERATIONS} раундів SHA-256)`, 'info');
   };
 
   const handleLogin = async () => {
     if (lockoutSeconds > 0 || !storedAuth) return;
     const cleaned = pinInput.trim();
-    if (!/^\d{4}$/.test(cleaned)) {
-      setAuthError('PIN-код має складатися рівно з 4 цифр');
+    if (!/^\d{6}$/.test(cleaned)) {
+      setAuthError('PIN-код має складатися рівно з 6 цифр');
       return;
     }
 
-    const candidateHash = hashPinSha256(cleaned, storedAuth.salt);
+    const iterations = storedAuth.iterations || KDF_ITERATIONS;
+    const candidateHash = hashPinKdf(cleaned, storedAuth.salt, iterations);
     let matched = null;
-    if (candidateHash === storedAuth.ownerHash) {
+    if (constantTimeEqual(candidateHash, storedAuth.ownerHash)) {
       matched = { role: 'OWNER', label: 'Власник (Owner)' };
-    } else if (candidateHash === storedAuth.operatorHash) {
+    } else if (constantTimeEqual(candidateHash, storedAuth.operatorHash)) {
       matched = { role: 'OPERATOR', label: 'Оператор (HoReCa)' };
     }
 
@@ -438,21 +489,22 @@ export default function App() {
       setFailedAttempts(0);
       setAuthError('');
       await safeStoreDelete(STORE_LOCKOUT_KEY);
-      pushLog('AUTH OK', `Успішний вхід: ${matched.label} (SHA-256 + RBAC)`, 'info');
+      pushLog('AUTH OK', `Успішний вхід: ${matched.label} (KDF SHA-256 + RBAC)`, 'info');
       showBanner(`Вітаємо! Роль: ${matched.label}`, 'success');
     } else {
       const nextFails = failedAttempts + 1;
       setPinInput('');
       if (nextFails >= 5) {
-        const lockoutUntil = Date.now() + 60 * 1000;
+        const now = Date.now();
+        const lockoutUntil = now + 60 * 1000;
         setLockoutSeconds(60);
         setFailedAttempts(0);
-        await safeStoreSet(STORE_LOCKOUT_KEY, { failedAttempts: 0, lockoutUntil });
+        await safeStoreSet(STORE_LOCKOUT_KEY, { failedAttempts: 0, lockedAt: now, lockoutUntil });
         setAuthError('Перевищено ліміт спроб! Вхід заблоковано на 60 с (збережено в Keystore).');
         pushLog('BRUTE-FORCE', '5 невдалих спроб — персистентне блокування (60 с)', 'danger');
       } else {
         setFailedAttempts(nextFails);
-        await safeStoreSet(STORE_LOCKOUT_KEY, { failedAttempts: nextFails, lockoutUntil: 0 });
+        await safeStoreSet(STORE_LOCKOUT_KEY, { failedAttempts: nextFails, lockedAt: 0, lockoutUntil: 0 });
         setAuthError(`Невірний PIN-код. Залишилось спроб: ${5 - nextFails}`);
         pushLog('AUTH FAIL', `Невдала спроба автентифікації (${nextFails}/5)`, 'warn');
       }
@@ -799,9 +851,14 @@ export default function App() {
       pushLog('INPUT BLOCK', `Підозріла адреса API: "${cleaned.slice(0, 28)}"`, 'danger');
       return;
     }
+    if (/^http:\/\//i.test(cleaned)) {
+      setGatewayUrlError('TLS-захист: відкритий HTTP заборонено, використовуйте лише https://');
+      pushLog('TLS BLOCK', `Заблоковано нешифрований HTTP-запит: ${cleaned.slice(0, 32)}`, 'danger');
+      return;
+    }
     if (!GATEWAY_URL_REGEX.test(cleaned)) {
-      setGatewayUrlError('SSRF-захист: дозволено лише локальні IP (192.168.x.x, 10.x.x.x, 172.16-31.x.x) або *.local');
-      pushLog('SSRF BLOCK', `Заблоковано запит до недовіреного хоста: ${cleaned.slice(0, 32)}`, 'danger');
+      setGatewayUrlError('SSRF-захист: дозволено лише https:// + валідна RFC 1918 IP або *.local (порти 443/8443)');
+      pushLog('SSRF BLOCK', `Заблоковано запит до недовіреного хоста або порту: ${cleaned.slice(0, 32)}`, 'danger');
       return;
     }
 
@@ -909,17 +966,25 @@ export default function App() {
           <Text style={styles.authKicker}>DAZH806 SECURE • PROVISIONING</Text>
           <Text style={styles.authTitle}>Первинна активація шлюзу</Text>
           <Text style={styles.authSub}>
-            Задайте 4-значні PIN-коди для ролей RBAC. Вони хешуються через SHA-256 із випадковою сіллю та зберігаються у Keystore/Keychain.
+            Задайте 6-значні PIN-коди для ролей RBAC. Вони захищаються через KDF ({KDF_ITERATIONS} раундів SHA-256 із сіллю) та зберігаються у Keystore/Keychain.
           </Text>
 
-          <Text style={styles.fieldLabel}>PIN Власника (Owner — повний доступ):</Text>
+          {storageWarning ? (
+            <View style={styles.storageWarnBox}>
+              <Text style={styles.storageWarnText}>
+                ⚠ Апаратний Keystore недоступний — використовується тимчасове сховище RAM.
+              </Text>
+            </View>
+          ) : null}
+
+          <Text style={styles.fieldLabel}>PIN Власника (Owner — 6 цифр, повний доступ):</Text>
           <TextInput
             style={[styles.input, styles.pinInput]}
-            placeholder="••••"
+            placeholder="••••••"
             placeholderTextColor="#475569"
             keyboardType="number-pad"
             secureTextEntry
-            maxLength={4}
+            maxLength={6}
             value={setupOwnerPin}
             onChangeText={(txt) => {
               setSetupOwnerPin(txt.replace(/[^0-9]/g, ''));
@@ -927,14 +992,14 @@ export default function App() {
             }}
           />
 
-          <Text style={styles.fieldLabel}>PIN Оператора (HoReCa — обмежені права):</Text>
+          <Text style={styles.fieldLabel}>PIN Оператора (HoReCa — 6 цифр, обмежені права):</Text>
           <TextInput
             style={[styles.input, styles.pinInput]}
-            placeholder="••••"
+            placeholder="••••••"
             placeholderTextColor="#475569"
             keyboardType="number-pad"
             secureTextEntry
-            maxLength={4}
+            maxLength={6}
             value={setupOperatorPin}
             onChangeText={(txt) => {
               setSetupOperatorPin(txt.replace(/[^0-9]/g, ''));
@@ -960,16 +1025,24 @@ export default function App() {
           <Text style={styles.authKicker}>DAZH806 SECURE • ZERO TRUST</Text>
           <Text style={styles.authTitle}>Автентифікація доступу</Text>
           <Text style={styles.authSub}>
-            Введіть 4-значний PIN-код шлюзу. Блокування Brute-force зберігається в захищеному сховищі й не скидається при перезапуску.
+            Введіть 6-значний PIN-код шлюзу. Блокування Brute-force зберігається в захищеному сховищі й захищене від відкату годинника.
           </Text>
+
+          {storageWarning ? (
+            <View style={styles.storageWarnBox}>
+              <Text style={styles.storageWarnText}>
+                ⚠ Апаратний Keystore недоступний — активний резервний режим RAM.
+              </Text>
+            </View>
+          ) : null}
 
           <TextInput
             style={[styles.input, styles.pinInput]}
-            placeholder="••••"
+            placeholder="••••••"
             placeholderTextColor="#475569"
             keyboardType="number-pad"
             secureTextEntry
-            maxLength={4}
+            maxLength={6}
             editable={lockoutSeconds === 0}
             value={pinInput}
             onChangeText={(txt) => {
@@ -992,8 +1065,8 @@ export default function App() {
 
           <View style={styles.demoHintBox}>
             <Text style={styles.demoHintTitle}>Захист облікових даних:</Text>
-            <Text style={styles.demoHintText}>• Жодних захардкоджених паролів у вихідному коді</Text>
-            <Text style={styles.demoHintText}>• Перевірка SHA-256 + сіль у Keystore / Keychain</Text>
+            <Text style={styles.demoHintText}>• 6-значний PIN + KDF ({KDF_ITERATIONS} раундів SHA-256 + сіль)</Text>
+            <Text style={styles.demoHintText}>• Порівняння хешів за сталий час (Constant-Time)</Text>
           </View>
         </View>
       </SafeAreaView>
@@ -1018,6 +1091,14 @@ export default function App() {
           </TouchableOpacity>
         </View>
       </View>
+
+      {storageWarning ? (
+        <View style={styles.topStorageBanner}>
+          <Text style={styles.storageWarnText}>
+            ⚠ Keystore недоступний — дані сесії зберігаються тимчасово в RAM
+          </Text>
+        </View>
+      ) : null}
 
       <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
         {activeTab === 'monitor' ? (
@@ -1668,7 +1749,7 @@ export default function App() {
       )}
 
       <Modal visible={addModalVisible} transparent animationType="slide">
-        <View style={styles.modalBackdrop}>
+        <View style={styles.modalBackdrop} onTouchStart={resetIdleTimer}>
           <View style={styles.modalCard}>
             <Text style={styles.modalTitle}>Підключити IoT-пристрій</Text>
             <Text style={styles.modalSub}>Оберіть пресет або введіть назву вручну:</Text>
@@ -1679,6 +1760,7 @@ export default function App() {
                   key={key}
                   style={[styles.presetChip, newType === key && styles.presetChipActive]}
                   onPress={() => {
+                    resetIdleTimer();
                     setNewType(key);
                     setNewName(prof.label.replace(/^[^ ]+ /, ''));
                   }}
@@ -1695,6 +1777,7 @@ export default function App() {
               maxLength={40}
               value={newName}
               onChangeText={(txt) => {
+                resetIdleTimer();
                 setNewName(txt);
                 setNewNameError('');
               }}
@@ -1706,6 +1789,7 @@ export default function App() {
               <TouchableOpacity
                 style={styles.modalCancelBtn}
                 onPress={() => {
+                  resetIdleTimer();
                   setAddModalVisible(false);
                   setNewNameError('');
                 }}
@@ -1721,7 +1805,7 @@ export default function App() {
       </Modal>
 
       <Modal visible={resetModalVisible} transparent animationType="fade">
-        <View style={styles.modalBackdrop}>
+        <View style={styles.modalBackdrop} onTouchStart={resetIdleTimer}>
           <View style={styles.modalCard}>
             <Text style={[styles.modalTitle, { color: '#FB7185' }]}>Factory Reset (NVS Wipe)</Text>
             <Text style={styles.modalSub}>
@@ -1730,7 +1814,10 @@ export default function App() {
             <View style={styles.modalActions}>
               <TouchableOpacity
                 style={styles.modalCancelBtn}
-                onPress={() => setResetModalVisible(false)}
+                onPress={() => {
+                  resetIdleTimer();
+                  setResetModalVisible(false);
+                }}
               >
                 <Text style={styles.modalCancelText}>Скасувати</Text>
               </TouchableOpacity>
@@ -2237,4 +2324,25 @@ const styles = StyleSheet.create({
     borderRadius: 8,
   },
   protoBadgeGreenText: { color: '#6EE7B7', fontSize: 10, fontWeight: '700' },
+  storageWarnBox: {
+    backgroundColor: '#451A03',
+    borderWidth: 1,
+    borderColor: '#B45309',
+    borderRadius: 10,
+    padding: 10,
+  },
+  topStorageBanner: {
+    backgroundColor: '#451A03',
+    borderBottomWidth: 1,
+    borderBottomColor: '#B45309',
+    paddingVertical: 6,
+    paddingHorizontal: 14,
+    alignItems: 'center',
+  },
+  storageWarnText: {
+    color: '#FCD34D',
+    fontSize: 11,
+    fontWeight: '600',
+    textAlign: 'center',
+  },
 });
